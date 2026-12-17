@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -112,28 +113,22 @@ func TestHasDocs(t *testing.T) {
 }
 
 func TestExtractTarGz_PathTraversal(t *testing.T) {
-	// Create an archive with a path traversal attempt.
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gz)
-	tw.WriteHeader(&tar.Header{
-		Name: "../../../etc/passwd",
-		Mode: 0o644,
-		Size: 4,
+	root := t.TempDir()
+	dir := filepath.Join(root, "docs")
+	archive := createTestDocsArchive(t, map[string]string{
+		"../outside.md": "outside",
+		"inside.md":     "inside",
 	})
-	tw.Write([]byte("evil"))
-	tw.Close()
-	gz.Close()
-
-	dir := t.TempDir()
-	err := extractTarGz(&buf, dir)
-	if err != nil {
+	if err := extractTarGz(bytes.NewReader(archive), dir); err != nil {
 		t.Fatal(err)
 	}
 
-	// The file should NOT have been extracted.
-	if _, err := os.Stat(filepath.Join(dir, "../../../etc/passwd")); err == nil {
-		t.Error("path traversal was not prevented")
+	if _, err := os.Lstat(filepath.Join(root, "outside.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("outside.md: want no entry, got %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "inside.md"))
+	if err != nil || string(got) != "inside" {
+		t.Errorf("inside.md: got %q, %v, want %q", got, err, "inside")
 	}
 }
 
