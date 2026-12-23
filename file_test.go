@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -157,16 +158,29 @@ func TestFileRegistryString(t *testing.T) {
 }
 
 func TestNewFileRegistryFromURL(t *testing.T) {
+	drivePath := "/C:/path/to/registry"
+	if runtime.GOOS == "windows" {
+		drivePath = drivePath[1:]
+	}
+
 	tests := []struct {
 		input    string
 		wantPath string
 		wantOK   bool
 	}{
 		// file:// URLs
-		{"file:///path/to/registry", "/path/to/registry", true},
-		{"file:///C:/path/to/registry", "/C:/path/to/registry", true},
+		{"file:///path/to/registry", filepath.FromSlash("/path/to/registry"), true},
+		{"file:///C:/path/to/registry", filepath.FromSlash(drivePath), true},
+		{"file:///tmp/my%20registry", filepath.FromSlash("/tmp/my registry"), true},
+		{"file://localhost/tmp/bcr", filepath.FromSlash("/tmp/bcr"), true},
+		{"file://LOCALHOST/tmp/a%23b%2520", filepath.FromSlash("/tmp/a#b%20"), true},
+		{"file://remote.example/bcr", "", false},
+		{"file://user@localhost/bcr", "", false},
+		{"file:///tmp/bad%2", "", false},
+		{"file://", "", false},
 
 		// Unix absolute paths
+		{"/tmp/raw%20path", "/tmp/raw%20path", true},
 		{"/absolute/path", "/absolute/path", true},
 		{"/", "/", true},
 
