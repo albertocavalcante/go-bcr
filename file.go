@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -31,27 +33,36 @@ func NewFileRegistry(root string) *FileRegistry {
 // NewFileRegistryFromURL creates a FileRegistry from a URL string.
 //
 // Supported formats:
-//   - file:///path/to/registry
+//   - file:///path/to/registry or file://localhost/path/to/registry
 //   - /absolute/path (Unix)
 //   - C:\path\to\registry (Windows)
 //   - C:/path/to/registry (Windows with forward slashes)
 //
 // Returns (nil, false) if the URL is not a file path.
-func NewFileRegistryFromURL(url string) (*FileRegistry, bool) {
-	// Handle file:// scheme
-	if strings.HasPrefix(url, "file://") {
-		path := strings.TrimPrefix(url, "file://")
-		return NewFileRegistry(path), true
+func NewFileRegistryFromURL(raw string) (*FileRegistry, bool) {
+	if strings.HasPrefix(raw, "file://") {
+		u, err := url.Parse(raw)
+		if err != nil || u.Path == "" || u.User != nil || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) {
+			return nil, false
+		}
+
+		// URL paths are already unescaped. A drive letter follows the
+		// leading slash on Windows, but is a regular path component on Unix.
+		path := u.Path
+		if runtime.GOOS == "windows" && strings.HasPrefix(path, "/") && isWindowsAbsolutePath(path[1:]) {
+			path = path[1:]
+		}
+		return NewFileRegistry(filepath.FromSlash(path)), true
 	}
 
 	// Handle absolute Unix paths
-	if strings.HasPrefix(url, "/") {
-		return NewFileRegistry(url), true
+	if strings.HasPrefix(raw, "/") {
+		return NewFileRegistry(raw), true
 	}
 
 	// Handle Windows absolute paths (C:\... or C:/...)
-	if isWindowsAbsolutePath(url) {
-		return NewFileRegistry(url), true
+	if isWindowsAbsolutePath(raw) {
+		return NewFileRegistry(raw), true
 	}
 
 	return nil, false
