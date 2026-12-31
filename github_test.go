@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -55,7 +56,6 @@ func TestFetchGitHubDocs_Live(t *testing.T) {
 }
 
 func TestFetchGitHubDocs(t *testing.T) {
-	t.Skip("requires rewrite transport for mock server -- covered by live_github_test in doczel")
 	// Mock GitHub API + raw file serving
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -68,9 +68,9 @@ func TestFetchGitHubDocs(t *testing.T) {
 		case "/api.github.com/repos/test-org/rules_go/contents/docs":
 			files := []githubFile{
 				{Name: "rules.md", Path: "docs/rules.md", Type: "file",
-					DownloadURL: "http://" + r.Host + "/raw/rules.md", Size: 100},
+					DownloadURL: "https://raw.githubusercontent.com/rules.md", Size: 100},
 				{Name: "README.md", Path: "docs/README.md", Type: "file",
-					DownloadURL: "http://" + r.Host + "/raw/README.md", Size: 50},
+					DownloadURL: "https://raw.githubusercontent.com/README.md", Size: 50},
 			}
 			json.NewEncoder(w).Encode(files)
 
@@ -98,7 +98,7 @@ A test rule.
 		WithBaseURL(srv.URL),
 		WithHTTPClient(&http.Client{
 			Transport: &rewriteTransport{
-				base:     http.DefaultTransport,
+				base:        http.DefaultTransport,
 				rewriteHost: srv.Listener.Addr().String(),
 			},
 		}),
@@ -136,6 +136,93 @@ A test rule.
 	}
 }
 
+func TestFetchGitHubDocsVersionAndPaths(t *testing.T) {
+	const api = "/api.github.com/repos/example/rules"
+	for _, tc := range []struct {
+		name, version, tag string
+		missingDocs        bool
+	}{
+		{"prefixed tag", "1.2.3", "v1.2.3", false},
+		{"bare tag", "1.2.3", "1.2.3", false},
+		{"already prefixed", "v1.2.3", "v1.2.3", false},
+		{"no matching tag", "1.0.0", "", false},
+		{"default branch", "", "", false},
+		{"tag without docs", "2.0.0", "v2.0.0", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/modules/rules/metadata.json" {
+					w.Write([]byte(`{"repository":["github:example/rules"]}`))
+					return
+				}
+				if strings.HasPrefix(r.URL.Path, api+"/git/ref/tags/") {
+					if tc.version == "" {
+						t.Error("unexpected tag lookup for an empty version")
+					}
+					if tc.tag != "" && r.URL.Path == api+"/git/ref/tags/"+tc.tag {
+						json.NewEncoder(w).Encode(map[string]string{"ref": "refs/tags/" + tc.tag})
+					} else {
+						http.NotFound(w, r)
+					}
+					return
+				}
+				if strings.HasPrefix(r.URL.Path, "/raw/") {
+					w.Write([]byte(r.URL.Path))
+					return
+				}
+
+				if got := r.URL.Query().Get("ref"); got != tc.tag {
+					t.Errorf("%s: ref = %q, want %q", r.URL.Path, got, tc.tag)
+				}
+				if tc.missingDocs {
+					http.NotFound(w, r)
+					return
+				}
+				switch dir := strings.TrimPrefix(r.URL.Path, api+"/contents/"); dir {
+				case "docs":
+					json.NewEncoder(w).Encode([]githubFile{
+						{Type: "dir", Path: "docs/go"},
+						{Type: "dir", Path: "docs/cc"},
+					})
+				case "docs/go", "docs/cc":
+					json.NewEncoder(w).Encode([]githubFile{{Type: "dir", Path: dir + "/core"}})
+				case "docs/go/core", "docs/cc/core":
+					json.NewEncoder(w).Encode([]githubFile{{
+						Type: "file", Name: "defs.md", Path: dir + "/defs.md",
+						DownloadURL: "https://raw.githubusercontent.com/" + dir,
+					}})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			c := New(WithBaseURL(srv.URL), WithHTTPClient(&http.Client{
+				Transport: &rewriteTransport{base: http.DefaultTransport, rewriteHost: srv.Listener.Addr().String()},
+			}))
+			dir, err := c.FetchGitHubDocs(t.Context(), "rules", tc.version)
+			if tc.missingDocs {
+				if err != ErrNoGitHubDocs {
+					t.Fatalf("got %v, want ErrNoGitHubDocs", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			for _, lang := range []string{"go", "cc"} {
+				data, err := os.ReadFile(filepath.Join(dir, lang, "core", "defs.md"))
+				if err != nil {
+					t.Error(err)
+				} else if string(data) != "/raw/docs/"+lang+"/core" {
+					t.Errorf("%s: wrong content %q", lang, data)
+				}
+			}
+		})
+	}
+}
+
 func TestIsStardocFile(t *testing.T) {
 	tests := []struct {
 		name string
@@ -148,7 +235,7 @@ func TestIsStardocFile(t *testing.T) {
 		{"README.md", false},
 		{"CHANGELOG.md", false},
 		{"CONTRIBUTING.md", false},
-		{"guide.md", true},  // accept unknown .md in docs/
+		{"guide.md", true}, // accept unknown .md in docs/
 		{"rules.txt", false},
 		{"BUILD.bazel", false},
 	}

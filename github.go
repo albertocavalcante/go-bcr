@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,7 +38,9 @@ func (c *Client) GitHubRepo(ctx context.Context, module string) (string, error) 
 //
 // It resolves the GitHub repo from BCR metadata, then searches the docs/
 // directory for stardoc-generated .md files. Downloaded files are written to
-// a temporary directory. The caller must clean up the directory when done.
+// a temporary directory with paths relative to docs/. The caller must clean up
+// the directory when done. The lookup tries the v-prefixed and bare version
+// tags, using the default branch only for an empty version or if neither exists.
 //
 // This is the fallback path when a module doesn't publish docs_url.
 func (c *Client) FetchGitHubDocs(ctx context.Context, module, version string) (string, error) {
@@ -46,8 +49,11 @@ func (c *Client) FetchGitHubDocs(ctx context.Context, module, version string) (s
 		return "", fmt.Errorf("bcr: FetchGitHubDocs %s: %w", module, err)
 	}
 
-	// Use GitHub API to list docs/ directory contents.
-	files, err := c.listGitHubDocsFiles(ctx, repo)
+	ref, err := c.gitHubDocsRef(ctx, repo, version)
+	if err != nil {
+		return "", fmt.Errorf("bcr: FetchGitHubDocs %s: %w", module, err)
+	}
+	files, err := c.listGitHubDocsFiles(ctx, repo, ref)
 	if err != nil {
 		return "", fmt.Errorf("bcr: FetchGitHubDocs %s: %w", module, err)
 	}
@@ -63,11 +69,22 @@ func (c *Client) FetchGitHubDocs(ctx context.Context, module, version string) (s
 
 	downloaded := 0
 	for _, f := range files {
+		rel, ok := strings.CutPrefix(f.Path, "docs/")
+		if !ok {
+			continue
+		}
+		local, err := filepath.Localize(rel)
+		if err != nil {
+			continue
+		}
 		data, err := c.fetchRaw(ctx, f.DownloadURL)
 		if err != nil {
 			continue // best-effort: skip files that fail
 		}
-		target := filepath.Join(dir, filepath.Base(f.Path))
+		target := filepath.Join(dir, local)
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			continue
+		}
 		if err := os.WriteFile(target, data, 0o644); err != nil {
 			continue
 		}
@@ -91,12 +108,30 @@ type githubFile struct {
 	Size        int    `json:"size"`
 }
 
-// listGitHubDocsFiles lists stardoc Markdown files in a repo's docs/ directory.
-// Recursively searches one level of subdirectories.
-func (c *Client) listGitHubDocsFiles(ctx context.Context, repo string) ([]githubFile, error) {
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/contents/docs", repo)
+// Resolve the release independently of the docs path: a tag may exist but
+// have no documentation, in which case we must not return another version.
+func (c *Client) gitHubDocsRef(ctx context.Context, repo, version string) (string, error) {
+	if version == "" {
+		return "", nil
+	}
+	bare := strings.TrimPrefix(version, "v")
+	for _, tag := range []string{"v" + bare, bare} {
+		apiURL := fmt.Sprintf("https://api.github.com/repos/%s/git/ref/tags/%s", repo, url.PathEscape(tag))
+		body, err := c.fetchGitHubAPI(ctx, apiURL)
+		if err != nil {
+			return "", err
+		}
+		if body != nil {
+			return tag, nil
+		}
+	}
+	return "", nil
+}
 
-	entries, err := c.fetchGitHubDir(ctx, apiURL)
+// listGitHubDocsFiles lists stardoc Markdown files in a repo's docs/ directory.
+// Search up to two levels below docs/ at the same ref.
+func (c *Client) listGitHubDocsFiles(ctx context.Context, repo, ref string) ([]githubFile, error) {
+	entries, err := c.fetchGitHubDir(ctx, repo, "docs", ref)
 	if err != nil {
 		return nil, err
 	}
@@ -108,8 +143,7 @@ func (c *Client) listGitHubDocsFiles(ctx context.Context, repo string) ([]github
 		}
 		// Search one level deep (e.g., docs/go/core/)
 		if e.Type == "dir" {
-			subURL := fmt.Sprintf("https://api.github.com/repos/%s/contents/%s", repo, e.Path)
-			subEntries, err := c.fetchGitHubDir(ctx, subURL)
+			subEntries, err := c.fetchGitHubDir(ctx, repo, e.Path, ref)
 			if err != nil {
 				continue
 			}
@@ -119,8 +153,7 @@ func (c *Client) listGitHubDocsFiles(ctx context.Context, repo string) ([]github
 				}
 				// One more level (docs/go/core/rules.md)
 				if se.Type == "dir" {
-					deepURL := fmt.Sprintf("https://api.github.com/repos/%s/contents/%s", repo, se.Path)
-					deepEntries, err := c.fetchGitHubDir(ctx, deepURL)
+					deepEntries, err := c.fetchGitHubDir(ctx, repo, se.Path, ref)
 					if err != nil {
 						continue
 					}
@@ -137,7 +170,25 @@ func (c *Client) listGitHubDocsFiles(ctx context.Context, repo string) ([]github
 	return files, nil
 }
 
-func (c *Client) fetchGitHubDir(ctx context.Context, apiURL string) ([]githubFile, error) {
+func (c *Client) fetchGitHubDir(ctx context.Context, repo, dir, ref string) ([]githubFile, error) {
+	u := url.URL{Scheme: "https", Host: "api.github.com", Path: "/repos/" + repo + "/contents/" + dir}
+	if ref != "" {
+		u.RawQuery = url.Values{"ref": {ref}}.Encode()
+	}
+	body, err := c.fetchGitHubAPI(ctx, u.String())
+	if err != nil || body == nil {
+		return nil, err
+	}
+
+	var entries []githubFile
+	if err := json.Unmarshal(body, &entries); err != nil {
+		return nil, fmt.Errorf("parse GitHub response: %w", err)
+	}
+	return entries, nil
+}
+
+// fetchGitHubAPI returns a nil body for a missing ref or directory.
+func (c *Client) fetchGitHubAPI(ctx context.Context, apiURL string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return nil, err
@@ -152,22 +203,13 @@ func (c *Client) fetchGitHubDir(ctx context.Context, apiURL string) ([]githubFil
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, nil // no docs/ directory
+		return nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GitHub API: HTTP %d for %s", resp.StatusCode, apiURL)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // 1MB limit
-	if err != nil {
-		return nil, err
-	}
-
-	var entries []githubFile
-	if err := json.Unmarshal(body, &entries); err != nil {
-		return nil, fmt.Errorf("parse GitHub response: %w", err)
-	}
-	return entries, nil
+	return io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // 1MB limit
 }
 
 func (c *Client) fetchRaw(ctx context.Context, url string) ([]byte, error) {
